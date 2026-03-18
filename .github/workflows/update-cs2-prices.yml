@@ -127,40 +127,68 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
         run: git clone --depth 1 https://github.com/eovacius/csgodatabase-scraper.git scraper_workspace
 
-      - name: Patch scraper Chrome flags for GitHub Actions
+      - name: Patch scraper for GitHub Actions
         if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
         shell: bash
         run: |
           python - <<'PY'
+          import re
           from pathlib import Path
 
           candidates = list(Path("scraper_workspace").rglob("*.go"))
-          target = None
-          original = None
+          config_target = None
+          config_original = None
 
           for path in candidates:
               text = path.read_text(encoding="utf-8")
               if 'chromedp.Flag("headless", Headless)' in text:
-                  target = path
-                  original = text
+                  config_target = path
+                  config_original = text
                   break
 
-          if target is None:
+          if config_target is None:
               raise SystemExit("Could not find scraper chromedp config file to patch.")
 
-          patched = original
-          if 'chromedp.Flag("no-sandbox", true)' not in patched:
-              patched = patched.replace(
+          config_patched = config_original
+          if 'chromedp.Flag("no-sandbox", true)' not in config_patched:
+              config_patched = config_patched.replace(
                   'chromedp.Flag("headless", Headless),',
                   'chromedp.Flag("headless", Headless),\n\t\tchromedp.Flag("no-sandbox", true),\n\t\tchromedp.Flag("disable-dev-shm-usage", true),',
                   1,
               )
 
-          if patched == original:
-              print(f"No patch needed for {target}")
+          if config_patched == config_original:
+              print(f"No Chrome patch needed for {config_target}")
           else:
-              target.write_text(patched, encoding="utf-8")
-              print(f"Patched Chrome flags in {target}")
+              config_target.write_text(config_patched, encoding="utf-8")
+              print(f"Patched Chrome flags in {config_target}")
+
+          agents_target = None
+          agents_original = None
+
+          for path in candidates:
+              text = path.read_text(encoding="utf-8")
+              if "var Agents = []string{" in text:
+                  agents_target = path
+                  agents_original = text
+                  break
+
+          if agents_target is None:
+              raise SystemExit("Could not find scraper agents list to patch.")
+
+          agents_patched = re.sub(
+              r"var Agents = \[\]string\{.*?\n\}",
+              "var Agents = []string{}",
+              agents_original,
+              count=1,
+              flags=re.S,
+          )
+
+          if agents_patched == agents_original:
+              print(f"No agent patch needed for {agents_target}")
+          else:
+              agents_target.write_text(agents_patched, encoding="utf-8")
+              print(f"Disabled agent scraping in {agents_target}")
           PY
 
       - name: Run scraper in stealth mode
