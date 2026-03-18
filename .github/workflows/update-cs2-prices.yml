@@ -127,6 +127,42 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
         run: git clone --depth 1 https://github.com/eovacius/csgodatabase-scraper.git scraper_workspace
 
+      - name: Patch scraper Chrome flags for GitHub Actions
+        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          candidates = list(Path("scraper_workspace").rglob("*.go"))
+          target = None
+          original = None
+
+          for path in candidates:
+              text = path.read_text(encoding="utf-8")
+              if 'chromedp.Flag("headless", Headless)' in text:
+                  target = path
+                  original = text
+                  break
+
+          if target is None:
+              raise SystemExit("Could not find scraper chromedp config file to patch.")
+
+          patched = original
+          if 'chromedp.Flag("no-sandbox", true)' not in patched:
+              patched = patched.replace(
+                  'chromedp.Flag("headless", Headless),',
+                  'chromedp.Flag("headless", Headless),\n\t\tchromedp.Flag("no-sandbox", true),\n\t\tchromedp.Flag("disable-dev-shm-usage", true),',
+                  1,
+              )
+
+          if patched == original:
+              print(f"No patch needed for {target}")
+          else:
+              target.write_text(patched, encoding="utf-8")
+              print(f"Patched Chrome flags in {target}")
+          PY
+
       - name: Run scraper in stealth mode
         if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
         working-directory: scraper_workspace
