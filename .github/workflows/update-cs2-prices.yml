@@ -201,6 +201,53 @@ jobs:
           go mod download
           go run . --stealth
 
+      - name: Inspect scraper output
+        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          base = Path("scraper_workspace")
+          json_files = sorted(base.glob("json/**/*.json"))
+          print(f"Total JSON files: {len(json_files)}")
+
+          skin_like_files = []
+          populated_skin_files = []
+
+          for path in json_files:
+              try:
+                  payload = json.loads(path.read_text(encoding="utf-8"))
+              except Exception:
+                  try:
+                      payload = json.loads(path.read_text(encoding="utf-8-sig"))
+                  except Exception:
+                      continue
+
+              items = None
+              if isinstance(payload, dict):
+                  items = payload.get("skins") or payload.get("Skins")
+              elif isinstance(payload, list):
+                  items = payload
+
+              if isinstance(items, list):
+                  skin_like_files.append(str(path))
+                  if any(isinstance(item, dict) and (item.get("name") or item.get("skin") or item.get("skin_name")) for item in items):
+                      populated_skin_files.append(str(path))
+
+          print(f"Skin-like JSON files: {len(skin_like_files)}")
+          print(f"Populated skin JSON files: {len(populated_skin_files)}")
+          print("Sample populated files:")
+          for sample in populated_skin_files[:10]:
+              print(sample)
+
+          if not populated_skin_files:
+              raise SystemExit(
+                  "Scraper completed but produced no populated skin JSON files. This usually means the upstream site blocked scraping or the scraper format changed."
+              )
+          PY
+
       - name: Sync metadata and prices to Supabase
         if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
         run: python update_prices.py
