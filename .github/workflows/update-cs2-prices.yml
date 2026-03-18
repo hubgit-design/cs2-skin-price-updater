@@ -3,8 +3,6 @@ name: Update CS2 Prices
 on:
   workflow_dispatch:
   schedule:
-    # GitHub Actions cannot use repository variables directly in on.schedule.cron.
-    # This workflow wakes up every 30 minutes and applies vars.CRON_SCHEDULE at runtime.
     - cron: "*/30 * * * *"
 
 permissions:
@@ -21,11 +19,10 @@ jobs:
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-      ENABLE_METADATA_SYNC: ${{ vars.ENABLE_METADATA_SYNC || 'true' }}
-      SUPABASE_TABLE: ${{ vars.SUPABASE_TABLE || 'skins' }}
+      PRICEFORGE_API_KEY: ${{ secrets.PRICEFORGE_API_KEY }}
+      SUPABASE_TABLE: ${{ vars.SUPABASE_TABLE || 'case_skins' }}
       SUPABASE_SCHEMA: public
-      PRICE_FIELD: ${{ vars.PRICE_FIELD || 'steam_price' }}
-      SCRAPER_OUTPUT_DIR: ${{ github.workspace }}/scraper_workspace
+      PRICE_FIELD: ${{ vars.PRICE_FIELD || 'min_price' }}
       CRON_SCHEDULE: ${{ vars.CRON_SCHEDULE || '0 */12 * * *' }}
 
     steps:
@@ -105,149 +102,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Setup Go
-        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.22"
-          cache: true
-
-      - name: Setup Chrome
-        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
-        id: chrome
-        uses: browser-actions/setup-chrome@v1
-
       - name: Install Python dependencies
         if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Clone scraper repository
-        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
-        run: git clone --depth 1 https://github.com/eovacius/csgodatabase-scraper.git scraper_workspace
-
-      - name: Patch scraper for GitHub Actions
-        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
-        shell: bash
-        run: |
-          python - <<'PY'
-          import re
-          from pathlib import Path
-
-          candidates = list(Path("scraper_workspace").rglob("*.go"))
-          config_target = None
-          config_original = None
-
-          for path in candidates:
-              text = path.read_text(encoding="utf-8")
-              if 'chromedp.Flag("headless", Headless)' in text:
-                  config_target = path
-                  config_original = text
-                  break
-
-          if config_target is None:
-              raise SystemExit("Could not find scraper chromedp config file to patch.")
-
-          config_patched = config_original
-          if 'chromedp.Flag("no-sandbox", true)' not in config_patched:
-              config_patched = config_patched.replace(
-                  'chromedp.Flag("headless", Headless),',
-                  'chromedp.Flag("headless", Headless),\n\t\tchromedp.Flag("no-sandbox", true),\n\t\tchromedp.Flag("disable-dev-shm-usage", true),',
-                  1,
-              )
-
-          if config_patched == config_original:
-              print(f"No Chrome patch needed for {config_target}")
-          else:
-              config_target.write_text(config_patched, encoding="utf-8")
-              print(f"Patched Chrome flags in {config_target}")
-
-          agents_target = None
-          agents_original = None
-
-          for path in candidates:
-              text = path.read_text(encoding="utf-8")
-              if "var Agents = []string{" in text:
-                  agents_target = path
-                  agents_original = text
-                  break
-
-          if agents_target is None:
-              raise SystemExit("Could not find scraper agents list to patch.")
-
-          agents_patched = re.sub(
-              r"var Agents = \[\]string\{.*?\n\}",
-              "var Agents = []string{}",
-              agents_original,
-              count=1,
-              flags=re.S,
-          )
-
-          if agents_patched == agents_original:
-              print(f"No agent patch needed for {agents_target}")
-          else:
-              agents_target.write_text(agents_patched, encoding="utf-8")
-              print(f"Disabled agent scraping in {agents_target}")
-          PY
-
-      - name: Run scraper in stealth mode
-        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
-        working-directory: scraper_workspace
-        env:
-          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
-          CHROMIUM_PATH: ${{ steps.chrome.outputs.chrome-path }}
-        run: |
-          go mod download
-          go run . --stealth
-
-      - name: Inspect scraper output
-        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
-        shell: bash
-        run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
-
-          base = Path("scraper_workspace")
-          json_files = sorted(base.glob("json/**/*.json"))
-          print(f"Total JSON files: {len(json_files)}")
-
-          skin_like_files = []
-          populated_skin_files = []
-
-          for path in json_files:
-              try:
-                  payload = json.loads(path.read_text(encoding="utf-8"))
-              except Exception:
-                  try:
-                      payload = json.loads(path.read_text(encoding="utf-8-sig"))
-                  except Exception:
-                      continue
-
-              items = None
-              if isinstance(payload, dict):
-                  items = payload.get("skins") or payload.get("Skins")
-              elif isinstance(payload, list):
-                  items = payload
-
-              if isinstance(items, list):
-                  skin_like_files.append(str(path))
-                  if any(isinstance(item, dict) and (item.get("name") or item.get("skin") or item.get("skin_name")) for item in items):
-                      populated_skin_files.append(str(path))
-
-          print(f"Skin-like JSON files: {len(skin_like_files)}")
-          print(f"Populated skin JSON files: {len(populated_skin_files)}")
-          print("Sample populated files:")
-          for sample in populated_skin_files[:10]:
-              print(sample)
-
-          if not populated_skin_files:
-              raise SystemExit(
-                  "Scraper completed but produced no populated skin JSON files. This usually means the upstream site blocked scraping or the scraper format changed."
-              )
-          PY
-
-      - name: Sync metadata and prices to Supabase
+      - name: Sync prices from PriceForge to Supabase
         if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
         run: python update_prices.py

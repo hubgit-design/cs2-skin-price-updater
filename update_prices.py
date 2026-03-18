@@ -1,17 +1,15 @@
-import json
 import logging
 import os
-import re
-from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import requests
 
-# --- KONFIGURASYON ---
-METADATA_URL = "https://raw.githubusercontent.com/ByMykel/CSGO-API/main/public/api/en/skins_not_grouped.json"
+PRICEFORGE_API_BASE = "https://api.priceforge.dev/api/v1/prices"
+REQUEST_TIMEOUT = 30
 UPSERT_BATCH_SIZE = 100
-REQUEST_TIMEOUT = 45
-WEAR_SUFFIX_RE = re.compile(r"\s+\(([^()]*)\)\s*$")
+MAX_WORKERS = 20
 
 
 def setup_logging():
@@ -20,73 +18,6 @@ def setup_logging():
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%H:%M:%S",
     )
-
-
-def normalize_token(value: str) -> str:
-    value = value or ""
-    value = value.replace("StatTrak(TM)", "StatTrak")
-    value = value.replace("StatTrak™", "StatTrak")
-    value = value.replace("\u2122", "")
-    value = value.replace("\u2605", "")
-    value = value.replace("|", " | ")
-    value = re.sub(r"\s+", " ", value).strip().casefold()
-    return value
-
-
-def strip_wear_suffix(value: str) -> str:
-    return WEAR_SUFFIX_RE.sub("", (value or "").strip()).strip()
-
-
-def parse_name_flags(name: str) -> Tuple[str, bool, bool]:
-    cleaned = strip_wear_suffix(name)
-    normalized = normalize_token(cleaned)
-
-    stat_trak = normalized.startswith("stattrak ")
-    souvenir = normalized.startswith("souvenir ")
-
-    if stat_trak:
-        cleaned = re.sub(r"^\s*StatTrak(?:\(TM\)|™)?\s*", "", cleaned, flags=re.IGNORECASE)
-    if souvenir:
-        cleaned = re.sub(r"^\s*Souvenir\s*", "", cleaned, flags=re.IGNORECASE)
-
-    return cleaned.strip(), stat_trak, souvenir
-
-
-def split_weapon_and_skin(name: str) -> Tuple[str, str]:
-    cleaned, _, _ = parse_name_flags(name)
-    if " | " in cleaned:
-        weapon_name, skin_name = cleaned.split(" | ", 1)
-        return weapon_name.strip(), skin_name.strip()
-    return cleaned.strip(), ""
-
-
-def build_identity(
-    weapon_name: str, skin_name: str, stat_trak: bool, souvenir: bool
-) -> Tuple[str, str, bool, bool]:
-    return (
-        normalize_token(weapon_name),
-        normalize_token(skin_name),
-        stat_trak,
-        souvenir,
-    )
-
-
-def get_existing_skin_identity(row: Dict[str, Any]) -> Optional[Tuple[str, str, bool, bool]]:
-    raw_name = (row.get("name") or "").strip()
-    base_name, stat_trak, souvenir = parse_name_flags(raw_name)
-
-    weapon_name = (row.get("weapon_name") or "").strip()
-    skin_name = (row.get("skin_name") or "").strip()
-
-    if not weapon_name or not skin_name:
-        parsed_weapon, parsed_skin = split_weapon_and_skin(base_name)
-        weapon_name = weapon_name or parsed_weapon
-        skin_name = skin_name or parsed_skin
-
-    if not weapon_name:
-        return None
-
-    return build_identity(weapon_name, skin_name, stat_trak, souvenir)
 
 
 def extract_numeric_price(value: Any) -> Optional[float]:
@@ -98,124 +29,30 @@ def extract_numeric_price(value: Any) -> Optional[float]:
         return numeric_value if numeric_value > 0 else None
 
     if isinstance(value, str):
-        match = re.search(r"\d+(?:[.,]\d+)?", value.replace(",", "."))
-        if not match:
+        cleaned = value.replace(",", ".").strip()
+        try:
+            numeric_value = float(cleaned)
+        except ValueError:
             return None
-        numeric_value = float(match.group(0))
         return numeric_value if numeric_value > 0 else None
 
     return None
 
 
-def first_non_empty(mapping: Dict[str, Any], keys: Iterable[str]) -> Any:
-    for key in keys:
-        value = mapping.get(key)
-        if value not in (None, ""):
-            return value
-    return None
+def build_priceforge_item_name(row: Dict[str, Any]) -> Optional[str]:
+    raw_name = str(row.get("name") or "").strip()
+    weapon = str(row.get("weapon") or row.get("weapon_name") or "").strip()
 
+    if not raw_name:
+        return None
 
-def iter_scraped_skin_candidates(payload: Any) -> Iterable[Dict[str, Any]]:
-    if isinstance(payload, list):
-        for item in payload:
-            if isinstance(item, dict):
-                yield item
-        return
+    if " | " in raw_name:
+        return raw_name
 
-    if not isinstance(payload, dict):
-        return
+    if weapon:
+        return f"{weapon} | {raw_name}"
 
-    for key in ("Skins", "skins"):
-        items = payload.get(key)
-        if isinstance(items, list):
-            for item in items:
-                if isinstance(item, dict):
-                    yield item
-            return
-
-    if {"name", "weapon", "price"} <= set(payload.keys()):
-        yield payload
-
-
-def load_scraped_prices(json_files: List[Path]) -> Dict[Tuple[str, str, bool, bool], float]:
-    scraped_prices: Dict[Tuple[str, str, bool, bool], float] = {}
-    parsed_items = 0
-
-    for json_file in json_files:
-        logging.info(f"Scraper cikti dosyasi okunuyor: {json_file}")
-        try:
-            payload = json.loads(json_file.read_text(encoding="utf-8"))
-        except UnicodeDecodeError:
-            payload = json.loads(json_file.read_text(encoding="utf-8-sig"))
-
-        for item in iter_scraped_skin_candidates(payload):
-            weapon_name = str(first_non_empty(item, ("weapon", "weapon_name")) or "").strip()
-            skin_name = str(first_non_empty(item, ("name", "skin", "skin_name")) or "").strip()
-            if not weapon_name or not skin_name:
-                continue
-
-            parsed_items += 1
-            _, _, souvenir = parse_name_flags(f"{weapon_name} | {skin_name}")
-            price = item.get("price") or {}
-            minimum = price.get("min") if isinstance(price, dict) else {}
-
-            normal_price = None
-            stat_trak_price = None
-
-            if isinstance(minimum, dict):
-                normal_price = extract_numeric_price(minimum.get("value"))
-                stat_trak_price = extract_numeric_price(minimum.get("stattrak_value"))
-
-            if normal_price is None and isinstance(price, dict):
-                normal_price = extract_numeric_price(price.get("price_string"))
-
-            if stat_trak_price is None and isinstance(price, dict):
-                stat_trak_price = extract_numeric_price(price.get("price_stattrak_string"))
-
-            normal_identity = build_identity(weapon_name, skin_name, False, souvenir)
-            if normal_price is not None:
-                scraped_prices[normal_identity] = normal_price
-
-            stat_identity = build_identity(weapon_name, skin_name, True, souvenir)
-            if stat_trak_price is not None:
-                scraped_prices[stat_identity] = stat_trak_price
-
-    logging.info(f"Scraper'dan okunan skin kaydi: {parsed_items}")
-    logging.info(f"Fiyat kimligi olusturulan kayit: {len(scraped_prices)}")
-    return scraped_prices
-
-
-def build_price_updates(
-    existing_skins: List[Dict[str, Any]],
-    scraped_prices: Dict[Tuple[str, str, bool, bool], float],
-    price_field: str,
-) -> List[Dict[str, Any]]:
-    updates: List[Dict[str, Any]] = []
-    missing_matches = 0
-    unmatched_examples: List[str] = []
-
-    for row in existing_skins:
-        identity = get_existing_skin_identity(row)
-        if identity is None:
-            missing_matches += 1
-            if len(unmatched_examples) < 5:
-                unmatched_examples.append(str(row.get("name") or row.get("id")))
-            continue
-
-        matched_price = scraped_prices.get(identity)
-        if matched_price is None:
-            missing_matches += 1
-            if len(unmatched_examples) < 5:
-                unmatched_examples.append(str(row.get("name") or row.get("id")))
-            continue
-
-        updates.append({"id": row["id"], price_field: matched_price})
-
-    logging.info(f"Eslesen fiyat guncellemeleri: {len(updates)}")
-    logging.info(f"Eslesmeyen veya atlanan satirlar: {missing_matches}")
-    if unmatched_examples:
-        logging.info(f"Ornek eslesmeyen kayitlar: {unmatched_examples}")
-    return updates
+    return raw_name
 
 
 class SupabaseManager:
@@ -246,7 +83,8 @@ class SupabaseManager:
     def fetch_skins_minimal(self, table="skins"):
         logging.info(f"'{table}' tablosundan kimlik verileri cekiliyor...")
         select_options = [
-            "id,name,weapon_name,skin_name",
+            "id,name,weapon,weapon_name,skin_name",
+            "id,name,weapon",
             "id,name",
         ]
 
@@ -296,10 +134,7 @@ class SupabaseManager:
                 payload = {price_field: row[price_field]}
                 response = self.session.patch(
                     f"{self.url}/rest/v1/{table}",
-                    headers={
-                        **self.headers,
-                        "Prefer": "return=minimal",
-                    },
+                    headers=self.headers,
                     params={"id": f"eq.{row_id}"},
                     json=payload,
                     timeout=REQUEST_TIMEOUT,
@@ -308,10 +143,130 @@ class SupabaseManager:
             logging.info(f"Ilerleme: %{round((i + len(chunk)) / total * 100)}")
 
 
+class PriceForgeClient:
+    def __init__(self):
+        self.api_key = os.getenv("PRICEFORGE_API_KEY")
+        if not self.api_key:
+            raise RuntimeError(
+                "CRITICAL ERROR: PRICEFORGE_API_KEY bulunamadi! GitHub Secrets'i kontrol et."
+            )
+
+        self.api_key = self.api_key.strip()
+        self.session = requests.Session()
+        self.headers = {
+            "X-API-Key": self.api_key,
+            "Accept": "application/json",
+        }
+
+    def fetch_item_price(self, item_name: str) -> Tuple[str, Optional[float]]:
+        endpoint = f"{PRICEFORGE_API_BASE}/{quote(item_name, safe='')}"
+        response = self.session.get(
+            endpoint, headers=self.headers, timeout=REQUEST_TIMEOUT
+        )
+
+        if response.status_code == 404:
+            return item_name, None
+
+        response.raise_for_status()
+        payload = response.json()
+        prices = payload.get("prices") or {}
+
+        if isinstance(prices, dict):
+            for key in ("steam", "lowest", "default"):
+                price = extract_numeric_price(prices.get(key))
+                if price is not None:
+                    return item_name, price
+
+            for value in prices.values():
+                price = extract_numeric_price(value)
+                if price is not None:
+                    return item_name, price
+
+        return item_name, None
+
+
+def fetch_priceforge_prices(
+    item_names: List[str], client: PriceForgeClient
+) -> Dict[str, float]:
+    unique_items = sorted({name for name in item_names if name})
+    total = len(unique_items)
+    logging.info(f"PriceForge icin sorgulanacak benzersiz item sayisi: {total}")
+
+    prices: Dict[str, float] = {}
+    missing = 0
+    failed = 0
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_map = {
+            executor.submit(client.fetch_item_price, item_name): item_name
+            for item_name in unique_items
+        }
+        completed = 0
+
+        for future in as_completed(future_map):
+            item_name = future_map[future]
+            completed += 1
+            try:
+                _, price = future.result()
+            except Exception as exc:
+                failed += 1
+                if failed <= 5:
+                    logging.warning(f"PriceForge sorgusu basarisiz: {item_name} -> {exc}")
+                continue
+
+            if price is None:
+                missing += 1
+            else:
+                prices[item_name] = price
+
+            if completed % 250 == 0 or completed == total:
+                logging.info(
+                    f"PriceForge ilerleme: {completed}/{total} "
+                    f"(bulunan={len(prices)}, eksik={missing}, hatali={failed})"
+                )
+
+    logging.info(f"PriceForge fiyat bulunan item sayisi: {len(prices)}")
+    logging.info(f"PriceForge fiyat bulunamayan item sayisi: {missing}")
+    logging.info(f"PriceForge hata veren item sayisi: {failed}")
+    return prices
+
+
+def build_price_updates(
+    existing_skins: List[Dict[str, Any]],
+    prices_by_item: Dict[str, float],
+    price_field: str,
+) -> List[Dict[str, Any]]:
+    updates: List[Dict[str, Any]] = []
+    unmatched_examples: List[str] = []
+    missing_matches = 0
+
+    for row in existing_skins:
+        item_name = build_priceforge_item_name(row)
+        if not item_name:
+            missing_matches += 1
+            continue
+
+        matched_price = prices_by_item.get(item_name)
+        if matched_price is None:
+            missing_matches += 1
+            if len(unmatched_examples) < 5:
+                unmatched_examples.append(item_name)
+            continue
+
+        updates.append({"id": row["id"], price_field: matched_price})
+
+    logging.info(f"Eslesen fiyat guncellemeleri: {len(updates)}")
+    logging.info(f"Eslesmeyen veya atlanan satirlar: {missing_matches}")
+    if unmatched_examples:
+        logging.info(f"Ornek eslesmeyen kayitlar: {unmatched_examples}")
+    return updates
+
+
 def main():
     setup_logging()
     try:
         db = SupabaseManager()
+        priceforge = PriceForgeClient()
         table = os.getenv("SUPABASE_TABLE", "skins").strip() or "skins"
         default_price_field = "min_price" if table == "case_skins" else "steam_price"
         price_field = (
@@ -319,22 +274,20 @@ def main():
         )
 
         existing_skins = db.fetch_skins_minimal(table=table)
+        item_names = [
+            item_name
+            for item_name in (
+                build_priceforge_item_name(row) for row in existing_skins
+            )
+            if item_name
+        ]
 
-        output_dir = Path("./scraper_workspace")
-        os.makedirs(output_dir, exist_ok=True)
-
-        json_files = list(output_dir.glob("**/*.json"))
-        if not json_files:
-            logging.warning("Dosya bulunamadi: './scraper_workspace' icinde JSON dosyasi yok.")
-            return
-        logging.info(f"Bulunan scraper JSON dosya sayisi: {len(json_files)}")
-
-        scraped_prices = load_scraped_prices(json_files)
-        if not scraped_prices:
-            logging.warning("Scraper JSON dosyalarindan fiyat verisi cikartilamadi.")
+        prices_by_item = fetch_priceforge_prices(item_names, priceforge)
+        if not prices_by_item:
+            logging.warning("PriceForge uzerinden hic fiyat verisi alinamadi.")
             return
 
-        updates = build_price_updates(existing_skins, scraped_prices, price_field)
+        updates = build_price_updates(existing_skins, prices_by_item, price_field)
         db.bulk_update_prices(updates, table=table, price_field=price_field)
 
         logging.info("Senkronizasyon basariyla tamamlandi.")
