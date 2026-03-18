@@ -245,16 +245,37 @@ class SupabaseManager:
 
     def fetch_skins_minimal(self, table="skins"):
         logging.info(f"'{table}' tablosundan kimlik verileri cekiliyor...")
-        select_fields = "id,name,weapon_name,skin_name"
-        endpoint = f"{self.url}/rest/v1/{table}?select={select_fields}"
+        select_options = [
+            "id,name,weapon_name,skin_name",
+            "id,name",
+        ]
 
-        response = self.session.get(
-            endpoint, headers=self.headers, timeout=REQUEST_TIMEOUT
-        )
-        response.raise_for_status()
-        data = response.json()
-        logging.info(f"Veritabanindan {len(data)} skin basariyla hafizaya alindi.")
-        return data
+        last_error = None
+        for select_fields in select_options:
+            endpoint = f"{self.url}/rest/v1/{table}?select={select_fields}"
+            response = self.session.get(
+                endpoint, headers=self.headers, timeout=REQUEST_TIMEOUT
+            )
+
+            if response.ok:
+                data = response.json()
+                logging.info(
+                    f"Veritabanindan {len(data)} skin basariyla hafizaya alindi."
+                )
+                logging.info(f"Kullanilan select alani: {select_fields}")
+                return data
+
+            last_error = response
+            if response.status_code == 400 and select_fields != select_options[-1]:
+                logging.warning(
+                    f"Select alani gecersiz olabilir, daha dar sorgu denenecek: {select_fields}"
+                )
+                continue
+
+            response.raise_for_status()
+
+        if last_error is not None:
+            last_error.raise_for_status()
 
     def bulk_update_prices(
         self, updates: List[Dict[str, Any]], table="skins", price_field="steam_price"
