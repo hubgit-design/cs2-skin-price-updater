@@ -1,0 +1,142 @@
+name: Update CS2 Prices
+
+on:
+  workflow_dispatch:
+  schedule:
+    # GitHub Actions cannot use repository variables directly in on.schedule.cron.
+    # This workflow wakes up every 30 minutes and applies vars.CRON_SCHEDULE at runtime.
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-cs2-prices
+  cancel-in-progress: false
+
+jobs:
+  update-prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+      ENABLE_METADATA_SYNC: ${{ vars.ENABLE_METADATA_SYNC || 'true' }}
+      SUPABASE_TABLE: ${{ vars.SUPABASE_TABLE || 'skins' }}
+      SUPABASE_SCHEMA: public
+      PRICE_FIELD: ${{ vars.PRICE_FIELD || 'steam_price' }}
+      SCRAPER_OUTPUT_DIR: ${{ github.workspace }}/scraper_workspace
+      CRON_SCHEDULE: ${{ vars.CRON_SCHEDULE || '0 */12 * * *' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Decide whether this scheduled run should proceed
+        id: schedule_gate
+        if: github.event_name == 'schedule'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime, timedelta, timezone
+
+          cron_expr = os.environ.get("CRON_SCHEDULE", "0 */12 * * *").strip()
+          now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+          previous_tick = now - timedelta(minutes=30)
+
+          def parse_field(field, minimum, maximum):
+              allowed = set()
+              for part in field.split(","):
+                  part = part.strip()
+                  if not part:
+                      continue
+                  if part == "*":
+                      allowed.update(range(minimum, maximum + 1))
+                      continue
+                  if "/" in part:
+                      base, step_text = part.split("/", 1)
+                      step = int(step_text)
+                      if base == "*":
+                          start, end = minimum, maximum
+                      elif "-" in base:
+                          start_text, end_text = base.split("-", 1)
+                          start, end = int(start_text), int(end_text)
+                      else:
+                          start = int(base)
+                          end = maximum
+                      allowed.update(range(start, end + 1, step))
+                      continue
+                  if "-" in part:
+                      start_text, end_text = part.split("-", 1)
+                      allowed.update(range(int(start_text), int(end_text) + 1))
+                      continue
+                  allowed.add(int(part))
+              return allowed
+
+          def matches(dt, expr):
+              minute, hour, day, month, weekday = expr.split()
+              weekday_value = (dt.weekday() + 1) % 7
+              return (
+                  dt.minute in parse_field(minute, 0, 59)
+                  and dt.hour in parse_field(hour, 0, 23)
+                  and dt.day in parse_field(day, 1, 31)
+                  and dt.month in parse_field(month, 1, 12)
+                  and weekday_value in parse_field(weekday, 0, 6)
+              )
+
+          should_run = matches(now, cron_expr) and not matches(previous_tick, cron_expr)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"should_run={'true' if should_run else 'false'}\n")
+
+          print(f"CRON_SCHEDULE={cron_expr}")
+          print(f"UTC now={now.isoformat()}")
+          print(f"Proceed={should_run}")
+          PY
+
+      - name: Stop early when current tick does not match CRON_SCHEDULE
+        if: github.event_name == 'schedule' && steps.schedule_gate.outputs.should_run != 'true'
+        run: echo "Skipping this scheduled tick because it does not match CRON_SCHEDULE."
+
+      - name: Setup Python
+        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Go
+        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+
+      - name: Setup Chrome
+        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+
+      - name: Install Python dependencies
+        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Clone scraper repository
+        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
+        run: git clone --depth 1 https://github.com/eovacius/csgodatabase-scraper.git scraper_workspace
+
+      - name: Run scraper in stealth mode
+        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
+        working-directory: scraper_workspace
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+          CHROMIUM_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          go mod download
+          go run . --stealth
+
+      - name: Sync metadata and prices to Supabase
+        if: github.event_name == 'workflow_dispatch' || steps.schedule_gate.outputs.should_run == 'true'
+        run: python update_prices.py
