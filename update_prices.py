@@ -284,7 +284,6 @@ class SupabaseManager:
             logging.warning("Guncellenecek fiyat verisi bulunamadi.")
             return
 
-        endpoint = f"{self.url}/rest/v1/{table}"
         total = len(updates)
         logging.info(
             f"{total} adet '{price_field}' fiyat guncellemesi baslatiliyor..."
@@ -292,14 +291,20 @@ class SupabaseManager:
 
         for i in range(0, total, UPSERT_BATCH_SIZE):
             chunk = updates[i : i + UPSERT_BATCH_SIZE]
-            response = self.session.post(
-                endpoint,
-                headers=self.headers,
-                json=chunk,
-                params={"on_conflict": "id"},
-                timeout=REQUEST_TIMEOUT,
-            )
-            response.raise_for_status()
+            for row in chunk:
+                row_id = row["id"]
+                payload = {price_field: row[price_field]}
+                response = self.session.patch(
+                    f"{self.url}/rest/v1/{table}",
+                    headers={
+                        **self.headers,
+                        "Prefer": "return=minimal",
+                    },
+                    params={"id": f"eq.{row_id}"},
+                    json=payload,
+                    timeout=REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
             logging.info(f"Ilerleme: %{round((i + len(chunk)) / total * 100)}")
 
 
@@ -308,7 +313,10 @@ def main():
     try:
         db = SupabaseManager()
         table = os.getenv("SUPABASE_TABLE", "skins").strip() or "skins"
-        price_field = os.getenv("PRICE_FIELD", "steam_price").strip() or "steam_price"
+        default_price_field = "min_price" if table == "case_skins" else "steam_price"
+        price_field = (
+            os.getenv("PRICE_FIELD", default_price_field).strip() or default_price_field
+        )
 
         existing_skins = db.fetch_skins_minimal(table=table)
 
